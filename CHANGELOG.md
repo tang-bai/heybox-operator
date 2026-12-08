@@ -1,11 +1,12 @@
 # Changelog
 
-## 未发布修复（2026-12-08）
+## 2026-12-08（0.14.3：评论 v16 签名与公开读回）
 
 - 修复宿主 Replyer 在插件启动时尚未登录、随后扫码登录时仍使用空 `account_id` 的问题；每次创建聊天流前从当前凭据刷新账号，支持显式 `scope`，并透传宿主 `chat.open_session` 的业务错误。
 - 评论写请求升级为 v16 AES-GCM `_rnd`，保留网页端要求的 `heybox_id` / `device_id`；HTTP 200 但业务 `status=failed` 仍按拒绝处理，嵌套失败状态不会被评论 ID 误判为成功。
-- 诊断期间默认配置已切换为 `enabled=false`、`mode=dry_run`，并移除配置文件中的明文生图 API Key；恢复自动运营前请先轮换原密钥并完成官方网页端评论验证。
+- 默认配置改为 `enabled=false`、`mode=dry_run`，安装/升级后需显式开启并切到 `auto` 才会真正写入；既有安装的 `config.toml` 不受默认值影响，需自行调整。生图 API Key 只保存在本地 `config.toml`（不进仓库），恢复自动运营前请先轮换原密钥并完成官方网页端评论验证。
 - 修复评论仅发送者可见时被误记为 `verified`：自动发送必须在帖子评论树公开读回后才算成功；账号侧近期评论只用于诊断，隐藏/审核中的评论记录为 `readback_not_public`，不会自动重发。
+- 版本 `0.14.3`。
 
 本文件记录 heybox-operator（二次开发自 [HannJia/xiaoheihe-operator](https://github.com/HannJia/xiaoheihe-operator)）的变更，按时间倒序。
 

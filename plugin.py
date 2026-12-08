@@ -309,9 +309,9 @@ class XiaoheiheBasicSection(PluginConfigBase):
 
     enabled: bool = _ui_field(
         label="启用自动运营",
-        hint="发布版默认开启自动运营；关闭后只保留登录和只读检查，不执行自动发帖、评论或回复。",
+        hint="默认关闭；开启后才会自动发帖、评论或回复，关闭时只保留登录和只读检查。",
         order=0,
-        default=True,
+        default=False,
     )
     profile_id: str = _ui_field(
         label="小黑盒账号档案 ID",
@@ -321,9 +321,9 @@ class XiaoheiheBasicSection(PluginConfigBase):
     )
     mode: RunMode = _ui_field(
         label="运行模式",
-        hint="请选择 dry_run 或 auto；发布版默认 auto。dry_run 只生成并记录计划，auto 才会向小黑盒发送内容。",
+        hint="默认 dry_run：只生成并记录计划；切到 auto 才会向小黑盒发送内容。",
         order=2,
-        default="auto",
+        default="dry_run",
         placeholder="请选择 dry_run 或 auto",
     )
     manual_cookie: str = _ui_field(
