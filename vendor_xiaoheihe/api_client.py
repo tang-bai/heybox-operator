@@ -41,13 +41,14 @@ from .parsers import (
     parse_qr_response,
     parse_send_result,
     parse_thread_context,
+    response_status,
 )
 from .rate_limiter import AsyncRateLimiter
+from .aes_gcm import build_write_rnd
 from .request_signing import (
     RequestSigner,
     ensure_client_identity,
     generate_device_id,
-    generate_workshop_rnd,
 )
 from .security import redact_data
 
@@ -58,7 +59,7 @@ WEB_CLIENT_PARAMS = {
     "app": "web",
     "client_type": "web",
     "version": "999.0.4",
-    "web_version": "3.0",
+    "web_version": "2.5",
     "x_client_type": "web",
     "x_app": "heybox_website",
     "x_os_type": "Windows",
@@ -66,11 +67,23 @@ WEB_CLIENT_PARAMS = {
     "_notip": "true",
 }
 
-# Web form writes that share the comment endpoint's v3 query contract and _rnd.
+# 当前网页写请求契约：账号身份保留，v16 _rnd 由 nonce/时间/路径绑定。
+WRITE_CLIENT_PARAMS = {
+    "app": "heybox",
+    "web_version": "3.0",
+    "version": "999.0.4",
+    "x_client_version": "",
+}
 _WEB_FORM_WRITES = frozenset({EndpointName.CREATE_COMMENT, EndpointName.POST_LIKE})
 
 # The web chat panel sends private messages with its own UA and a cookie set
 # trimmed to the login cookies only. Mirrored from the web client contract.
+WEB_WRITE_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
+
 DIRECT_MESSAGE_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -219,7 +232,7 @@ class XiaoheiheApiClient:
                 follow_redirects=False,
                 headers={
                     "Accept": "application/json",
-                    "User-Agent": "AstrBot-Xiaoheihe-Adapter/1.1.3",
+                    "User-Agent": "AstrBot-Xiaoheihe-Adapter/1.3.7",
                 },
             )
         if self.credentials:
@@ -491,6 +504,7 @@ class XiaoheiheApiClient:
         *,
         root_comment_id: str = "",
         post_context: ThreadContext | None = None,
+        anonymous: bool = False,
     ) -> ThreadContext:
         # The reference mobile-web route returns the complete original post
         # when queried by link_id alone. A root-specific query may return a
@@ -512,6 +526,7 @@ class XiaoheiheApiClient:
             post_response = await self._request(
                 EndpointName.POST_TREE,
                 params=dict(base_params),
+                anonymous=anonymous,
             )
             try:
                 post_context = parse_thread_context(post_response.payload, post_id)
@@ -534,6 +549,7 @@ class XiaoheiheApiClient:
         thread_response = await self._request(
             EndpointName.POST_TREE,
             params=thread_params,
+            anonymous=anonymous,
         )
         try:
             thread_context = parse_thread_context(thread_response.payload, post_id)
@@ -843,60 +859,47 @@ class XiaoheiheApiClient:
         json_body: dict[str, Any] | None = None,
         form_body: dict[str, Any] | None = None,
         direct_message: bool = False,
+        anonymous: bool = False,
     ) -> ApiResponse:
         await self.start()
         if self._client is None:
             raise RuntimeError("HTTP Client 未初始化")
         contract = endpoint(name)
-        if contract.authenticated and self.credentials is None:
+        if contract.authenticated and self.credentials is None and not anonymous:
             raise CredentialInvalidError(
                 "账号未登录", status_code=401, category="credential_invalid"
             )
         is_web_form_write = name in _WEB_FORM_WRITES
+        request_params = dict(params or {})
+        for key, value in WEB_CLIENT_PARAMS.items():
+            request_params.setdefault(key, value)
+        if self.credentials and self.credentials.uid:
+            request_params.setdefault("heybox_id", self.credentials.uid)
         if is_web_form_write:
-            # Web comment and like endpoints use their own v3 parameter
-            # contract and Cookie authentication. Do not inherit the generic
-            # heybox_id or device_id URL parameters used by read endpoints.
-            request_params = {
-                "app": "heybox",
-                "os_type": "web",
-                "x_app": "heybox_website",
-                "x_client_type": "web",
-                "x_os_type": "Windows",
-                "x_client_version": "",
-                "client_type": "web",
-                "web_version": "3.0",
-                "version": "999.0.4",
-            }
-        else:
-            request_params = dict(params or {})
-            for key, value in WEB_CLIENT_PARAMS.items():
-                request_params.setdefault(key, value)
-            if direct_message:
-                # The chat route answers under the heybox app namespace and
-                # does not take the notification-suppression flag.
-                request_params["app"] = "heybox"
-                request_params.pop("_notip", None)
-            if self.credentials and self.credentials.uid:
-                request_params.setdefault("heybox_id", self.credentials.uid)
-        signed = self._signer.sign(
-            contract.method,
-            contract.path,
-            params=request_params,
-            json_body=json_body or form_body,
-            signing_key=self.credentials.signing_key if self.credentials else "",
-            device_id=self._device_id,
-            include_device_id=not is_web_form_write,
-        )
+            # 网页写入使用独立 v3 参数，并保留账号/设备身份；v16 _rnd
+            # 绑定本次 nonce、时间和端点路径。
+            request_params.update(WRITE_CLIENT_PARAMS)
+            request_params.pop("device_info", None)
+            request_params.pop("_notip", None)
+        elif direct_message:
+            # The chat route answers under the heybox app namespace and
+            # does not take the notification-suppression flag.
+            request_params["app"] = "heybox"
+            request_params.pop("_notip", None)
+        headers: dict[str, str] = {"Referer": "https://www.xiaoheihe.cn/"}
+        if anonymous:
+            # 公开读回不能携带插件 UA，否则“公开”验证仍可能命中账号视图/风控分支。
+            headers["User-Agent"] = WEB_WRITE_USER_AGENT
+            headers["Accept-Language"] = "zh,zh-CN;q=0.9"
         if is_web_form_write:
-            signed.params["_rnd"] = generate_workshop_rnd(
-                int(signed.params["_time"]), signed.params["nonce"]
-            )
-        headers = dict(signed.headers)
-        headers["Referer"] = "https://www.xiaoheihe.cn/"
+            # 浏览器从帖子页提交评论；使用帖子页 Referer 和禁缓存头。
+            link_id = str((form_body or {}).get("link_id") or "").strip()
+            if link_id:
+                headers["Referer"] = f"https://www.xiaoheihe.cn/app/bbs/link/{link_id}"
+            headers["Cache-Control"] = "no-cache"
+            headers["User-Agent"] = WEB_WRITE_USER_AGENT
+            headers["Accept-Language"] = "zh,zh-CN;q=0.9"
         if direct_message:
-            # The chat panel presents itself as a browser tab with a trimmed
-            # cookie set; reusing the generic client UA/cookies is rejected.
             headers["User-Agent"] = DIRECT_MESSAGE_USER_AGENT
             headers["Accept-Language"] = "zh,zh-CN;q=0.9"
             cookie_header = self._direct_message_cookie_header()
@@ -920,6 +923,20 @@ class XiaoheiheApiClient:
         retry_count = 0
         while True:
             await self._limiter.wait()
+            # Generate _time/nonce/hkey/_rnd only after throttling, matching
+            # the browser and preventing queued writes from using stale tokens.
+            signed = self._signer.sign(
+                contract.method,
+                contract.path,
+                params=request_params,
+                json_body=json_body or form_body,
+                signing_key=self.credentials.signing_key if self.credentials else "",
+                device_id=self._device_id,
+            )
+            if is_web_form_write:
+                signed.params["_rnd"] = build_write_rnd(
+                    signed.params["nonce"], signed.params["_time"], contract.path
+                )
             try:
                 response = await self._client.request(
                     contract.method,
@@ -1288,22 +1305,63 @@ def _find_first_value(value: Any, *keys: str) -> str:
     return ""
 
 
+def _response_shape_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a bounded redacted shape summary for diagnostics."""
+    summary: dict[str, Any] = {"top_fields": sorted(str(key) for key in payload)[:80]}
+    candidate = payload.get("result", payload.get("data", payload))
+    if isinstance(candidate, Mapping):
+        summary["candidate_fields"] = sorted(str(key) for key in candidate)[:80]
+        marker = candidate.get("status", candidate.get("stat"))
+        if marker is not None and not isinstance(marker, (Mapping, list)):
+            summary["status"] = str(marker)[:80]
+    elif isinstance(candidate, list):
+        summary["candidate_type"] = "list"
+        summary["candidate_count"] = len(candidate)
+    else:
+        summary["candidate_type"] = type(candidate).__name__
+    return summary
+
+
+def _notification_response_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """记录通知轮询的有限响应形状，避免日志打印消息正文或 Cookie。"""
+    summary: dict[str, Any] = {"top_fields": sorted(str(key) for key in payload)[:80]}
+    candidate = payload.get("result", payload.get("data", payload))
+    if isinstance(candidate, Mapping):
+        summary["candidate_fields"] = sorted(str(key) for key in candidate)[:80]
+        raw_items = candidate.get("items", candidate.get("messages", candidate.get("list", [])))
+        if isinstance(raw_items, list):
+            summary["raw_count"] = len(raw_items)
+            fields: set[str] = set()
+            types: set[str] = set()
+            for item in raw_items[:5]:
+                if isinstance(item, Mapping):
+                    fields.update(str(key) for key in item)
+                    marker = item.get("message_type", item.get("type"))
+                    if marker is not None:
+                        types.add(str(marker)[:40])
+            summary["item_fields"] = sorted(fields)[:80]
+            summary["message_types"] = sorted(types)[:20]
+        else:
+            summary["list_type"] = type(raw_items).__name__
+    elif isinstance(candidate, list):
+        summary["candidate_type"] = "list"
+        summary["raw_count"] = len(candidate)
+    else:
+        summary["candidate_type"] = type(candidate).__name__
+    return summary
+
+
 def _upstream_error(payload: Mapping[str, Any]) -> str:
-    marker = payload.get("status", payload.get("stat"))
-    if marker is None or isinstance(marker, (Mapping, list)):
+    marker, raw_message = response_status(payload)
+    if not marker or marker in {"ok", "success", "200", "0"}:
         return ""
-    normalized = str(marker).strip().casefold()
-    if not normalized or normalized in {"ok", "success", "200"}:
-        return ""
-    raw_message = payload.get("msg", payload.get("message", payload.get("error", "")))
     message = redact_data(str(raw_message)) if raw_message else ""
     suffix = f": {str(message)[:300]}" if message else ""
     return f"小黑盒 API 返回非成功状态 {str(marker)[:80]}{suffix}"
 
 
 def _is_relogin_response(payload: Mapping[str, Any]) -> bool:
-    marker = str(payload.get("status", payload.get("stat", ""))).strip().casefold()
-    message = str(payload.get("msg", payload.get("message", payload.get("error", ""))))
+    marker, message = response_status(payload)
     hint = f"{marker} {message}".casefold()
     return any(
         token in hint
@@ -1318,51 +1376,3 @@ def _is_relogin_response(payload: Mapping[str, Any]) -> bool:
             "登录失效",
         )
     )
-
-
-def _response_shape_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
-    candidate = payload.get("result", payload.get("data", payload))
-    summary: dict[str, Any] = {
-        "top_fields": sorted(str(key) for key in payload)[:50],
-        "result_type": type(candidate).__name__,
-    }
-    marker = payload.get("status", payload.get("stat"))
-    if marker is not None and not isinstance(marker, (Mapping, list)):
-        summary["status"] = str(marker)[:80]
-    if isinstance(candidate, Mapping):
-        summary["result_fields"] = sorted(str(key) for key in candidate)[:50]
-    elif isinstance(candidate, list):
-        summary["result_count"] = len(candidate)
-    return summary
-
-
-def _notification_response_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
-    summary = _response_shape_summary(payload)
-    candidate = payload.get("result", payload.get("data", payload))
-    raw_items: Any = []
-    if isinstance(candidate, Mapping):
-        for key in ("items", "messages", "list"):
-            if key in candidate:
-                raw_items = candidate[key]
-                summary["list_field"] = key
-                break
-    elif isinstance(candidate, list):
-        raw_items = candidate
-        summary["list_field"] = "result"
-    if isinstance(raw_items, list):
-        summary["raw_count"] = len(raw_items)
-        field_names: set[str] = set()
-        message_types: set[str] = set()
-        for item in raw_items[:5]:
-            if not isinstance(item, Mapping):
-                continue
-            field_names.update(str(key) for key in item)
-            marker = item.get("message_type", item.get("type"))
-            if marker is not None:
-                message_types.add(str(marker)[:40])
-        summary["item_fields"] = sorted(field_names)[:80]
-        summary["message_types"] = sorted(message_types)[:20]
-    else:
-        summary["list_type"] = type(raw_items).__name__
-    summary["checked_at"] = datetime.now(UTC).isoformat()
-    return summary

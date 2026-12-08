@@ -52,6 +52,38 @@ def _id(mapping: Mapping[str, Any], *keys: str) -> str:
     return str(value) if value is not None else ""
 
 
+_STATUS_SUCCESS = frozenset({"", "ok", "success", "200", "0"})
+
+
+def response_status(payload: Mapping[str, Any]) -> tuple[str, str]:
+    """读取有限深度的业务状态；嵌套失败优先于外层成功。"""
+
+    def visit(value: Any, depth: int = 0) -> tuple[str, str]:
+        if depth > 3 or not isinstance(value, Mapping):
+            return "", ""
+        success = ("", "")
+        for key in ("status", "stat"):
+            marker = value.get(key)
+            if marker is None or isinstance(marker, (Mapping, list, tuple)):
+                continue
+            normalized = str(marker).strip().casefold()
+            message = str(_first(value, "msg", "message", "error", default="") or "")
+            if normalized and normalized not in _STATUS_SUCCESS:
+                return normalized, message
+            if normalized:
+                success = (normalized, message)
+                break
+        for key in ("result", "data", "response", "payload"):
+            nested = visit(value.get(key), depth + 1)
+            if nested[0] and nested[0] not in _STATUS_SUCCESS:
+                return nested
+            if nested[0] and not success[0]:
+                success = nested
+        return success
+
+    return visit(payload)
+
+
 def _timestamp(value: Any) -> float:
     try:
         result = float(value)
@@ -687,8 +719,8 @@ def parse_notification_post_context(
 
 
 def parse_send_result(payload: Mapping[str, Any]) -> SendResult:
-    status = str(_first(payload, "status", "stat")).casefold()
-    if status and status not in {"ok", "success"}:
+    status, _message = response_status(payload)
+    if status and status not in _STATUS_SUCCESS:
         raise ResponseShapeError("评论发送响应未返回成功状态")
     comment_id = _find_comment_id(payload)
     if not status and not comment_id:

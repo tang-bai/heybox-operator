@@ -568,6 +568,12 @@ class XiaoheiheContentSection(PluginConfigBase):
         order=9,
         default="",
     )
+    host_replyer_scope: str = _ui_field(
+        label="宿主 Replyer 路由 scope（可选）",
+        hint="通常留空。只有宿主为同一账号配置了多个作用域时，才填写与目标聊天流完全一致的 scope；不要随意猜测。",
+        order=10,
+        default="",
+    )
 
 
 class XiaoheiheDirectMessageSection(PluginConfigBase):
@@ -795,6 +801,10 @@ class XiaoheiheConfig(PluginConfigBase):
     @property
     def host_replyer_stream_id(self) -> str:
         return str(self.content.host_replyer_stream_id or "").strip()
+
+    @property
+    def host_replyer_scope(self) -> str:
+        return str(self.content.host_replyer_scope or "").strip()
 
     @property
     def summary_enabled(self) -> bool:
@@ -1027,6 +1037,12 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
             self.ctx.logger.exception("小黑盒配置页显示元数据修正失败，回退原始 Schema")
             return schema
 
+    def _current_host_account_id(self) -> str:
+        """返回当前登录账号，避免扫码登录后沿用启动时的空 UID。"""
+        runtime = getattr(self, "_runtime", None)
+        credentials = getattr(runtime, "credentials", None)
+        return str(getattr(credentials, "uid", "") or "").strip()
+
     async def on_load(self) -> None:
         data_dir = Path(self.ctx.paths.data_dir)
         self._store = OperatorStore(data_dir / "state.db")
@@ -1045,10 +1061,10 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         self._host_replyer = HostReplyer(
             self.ctx,
             profile_id=str(self.config.profile_id),
-            account_id=str(self._runtime.credentials.uid)
-            if self._runtime.credentials
-            else "",
+            account_id=self._current_host_account_id(),
+            account_id_provider=self._current_host_account_id,
             stream_id=str(self.config.host_replyer_stream_id or ""),
+            scope_id=str(self.config.host_replyer_scope or ""),
         )
         self._generator = ContentGenerator(
             self.ctx.llm,
@@ -1208,6 +1224,8 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                 persona=self._persona_identity,
                 writer=self._host_writer if self.config.use_host_replyer else None,
             )
+        if self._host_replyer is not None:
+            self._host_replyer.set_scope(self.config.host_replyer_scope)
         manual_cookie = str(self.config.manual_cookie or "").strip()
         if manual_cookie and manual_cookie != self._manual_cookie_applied:
             await self._apply_manual_cookie(manual_cookie)
@@ -1992,13 +2010,14 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                 verify_route,
                 content,
                 external_comment_id=result.external_comment_id,
+                public_only=True,
             )
-            status = OutgoingStatus.VERIFIED if verified else OutgoingStatus.SEND_UNKNOWN
+            status = OutgoingStatus.VERIFIED if verified else OutgoingStatus.ACCEPTED
             self._store.update_outgoing(
                 action_key,
                 status,
                 external_id=result.external_comment_id,
-                error="" if verified else "readback_not_found",
+                error="" if verified else "pending_public_readback",
             )
         except Exception as exc:  # noqa: BLE001
             category = str(getattr(exc, "category", ""))
@@ -2033,41 +2052,81 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         content: str,
         *,
         external_comment_id: str = "",
+        public_only: bool = False,
     ) -> bool:
         expected = _squash_text(content)
         if not expected:
             return False
         candidates: list[dict[str, object]] = []
+        read_client = client
+        anonymous_client = None
+        if public_only:
+            runtime = getattr(self, "_runtime", None)
+            get_client = getattr(runtime, "client", None)
+            if not callable(get_client):
+                # 测试替身/旧宿主没有 runtime.client(anonymous=...) 时，
+                # 退回传入 client；生产插件 on_load 会始终提供匿名客户端。
+                get_client = None
+            try:
+                if get_client is None:
+                    anonymous_client = None
+                    read_client = client
+                else:
+                    anonymous_client = await get_client(anonymous=True)
+                    read_client = anonymous_client
+            except Exception as exc:  # noqa: BLE001
+                self._log_debug("匿名公开评论客户端创建失败：%s", _error_label(exc))
         try:
-            # The thread tree is required for content-aware replies anyway.
-            # Flatten nested sub-comments so floor replies (楼中楼) can match.
-            context = await client.fetch_thread_context(
-                route.post_id,
-                root_comment_id=route.root_comment_id,
-            )
+            try:
+                context = await read_client.fetch_thread_context(
+                    route.post_id,
+                    root_comment_id=route.root_comment_id,
+                    anonymous=public_only,
+                )
+            except TypeError:
+                context = await read_client.fetch_thread_context(
+                    route.post_id,
+                    root_comment_id=route.root_comment_id,
+                )
             candidates.extend(_iter_comment_nodes(getattr(context, "comments", []) or []))
         except Exception as exc:  # noqa: BLE001
             self._log_debug("小黑盒评论读回核验失败：%s", _error_label(exc))
+        finally:
+            if anonymous_client is not None:
+                try:
+                    await anonymous_client.close()
+                except Exception:
+                    pass
+                anonymous_client = None
         if _comment_matches(candidates, expected, external_comment_id):
             return True
-        # Fallback: the account's own recent comments list, which also covers
-        # comments hidden from the public thread tree (e.g. pending ads/review).
+        if public_only:
+            return False
+        # 账号侧近期评论列表只能证明“本人可见”，不能证明公开可见。
         recent = getattr(client, "recent_comments", None)
-        if callable(recent):
-            try:
-                items = await recent(route, limit=30)
-                candidates.extend(
-                    _iter_comment_nodes(items if isinstance(items, list) else [])
+        if not callable(recent):
+            return False
+        try:
+            items = await recent(route, limit=30)
+            private_candidates = _iter_comment_nodes(items if isinstance(items, list) else [])
+            private_match = _comment_matches(private_candidates, expected, external_comment_id)
+            if private_match and public_only:
+                self._log_debug(
+                    "评论只出现在账号视图，尚未确认公开可见：post_id=%s comment_id=%s",
+                    route.post_id,
+                    external_comment_id,
                 )
-            except Exception as exc:  # noqa: BLE001
-                self._log_debug("小黑盒近期评论兜底核验失败：%s", _error_label(exc))
-        return _comment_matches(candidates, expected, external_comment_id)
+            return private_match and not public_only
+        except Exception as exc:  # noqa: BLE001
+            self._log_debug("小黑盒近期评论核验失败：%s", _error_label(exc))
+            return False
+        return False
 
     async def _reconcile_unknowns(self, client) -> None:
         if self._store is None:
             return
         rows: list[dict[str, object]] = []
-        for status in (OutgoingStatus.SENDING, OutgoingStatus.SEND_UNKNOWN):
+        for status in (OutgoingStatus.SENDING, OutgoingStatus.SEND_UNKNOWN, OutgoingStatus.ACCEPTED):
             rows.extend(self._store.list_outgoing(status=status, limit=30))
         for row in rows:
             metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
@@ -2084,6 +2143,7 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                         route,
                         str(row.get("content") or ""),
                         external_comment_id=str(row.get("external_id") or ""),
+                        public_only=True,
                     ):
                         self._store.update_outgoing(row["action_key"], OutgoingStatus.VERIFIED)
                 elif row.get("kind") == "post_like":
@@ -3463,6 +3523,8 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                 continue
             error = str(row.get("error") or "")
             if error.startswith("cancelled_by_user") or error.startswith("dm_"):
+                continue
+            if "评论功能暂不可用" in error or "feature_unavailable" in error:
                 continue
             metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
             row_post = str(metadata.get("post_id") or row.get("target_id") or "")

@@ -11,8 +11,9 @@
 - 主评论使用 `reply_id=-1`、`root_id=-1`。
 - 楼中楼使用收到评论的真实 `reply_id` 和 `root_id`。
 - 网页端查询字段使用 `web_version=3.0`、`version=999.0.4`、`client_type=web`、`x_app=heybox_website`。
-- 评论写入不附加通用的 `heybox_id` 和 `device_id` 字段。
-- `_time`、`nonce`、`hkey` 和 v15 `_rnd` 在请求边界统一生成。
+- 评论写入保留当前网页账号身份 `heybox_id` 和 `device_id`，并移除读取接口专用的 `device_info` / `_notip`。
+- `_time`、`nonce`、`hkey` 和 v16 `_rnd` 在限流后、请求边界统一生成；`_rnd` 使用 AES-256-GCM，明文绑定时间、nonce 和端点路径。
+- v15 HMAC `_rnd` 已被小黑盒服务端拒收；写请求必须使用 v16。
 
 ## 帖子点赞边界（0.5.0）
 
@@ -26,7 +27,7 @@
 - 会话列表：`GET /bbs/app/user/message?list_type=2`，返回和我有私信往来的人。
 - 单会话：`GET /chatroom/v2/msg/user?to_user_id=<对方UID>`，缺 `to_user_id` 时读不到任何会话内容。
 - 发送：`POST /chatroom/v2/msg/user`，查询 `to_user_id`，表单 `heybox_ack_id`、`img`、`msg`、`msg_type=6`。
-- 发送请求使用网页聊天面板的 User-Agent，Cookie 只带登录字段（`user_pkey`、`user_heybox_id`、`heybox_id`、`avatar`、`level`、`nickname`、`x_xhh_tokenid`），不带评论写入用的 v15 `_rnd`。
+- 发送请求使用网页聊天面板的 User-Agent，Cookie 只带登录字段（`user_pkey`、`user_heybox_id`、`heybox_id`、`avatar`、`level`、`nickname`、`x_xhh_tokenid`），不带评论写入用的 `_rnd`。
 - 确认：响应至少包含 `heychat_ack_id` / `msg_id` / `msg_seq` 之一才算发送成功；缺失时记 `send_unknown`，不重发。
 - `heybox_ack_id` 为进程内单调递增的确认号，避免网页端把重复提交当成同一条消息。
 - 限制信号：`禁止发送消息`、`禁止私信`、`私信功能已被限制` 触发 30 分钟暂停；`web_auth` / `name_verify` 协议提示触发 6 小时暂停并要求先在 App 完成认证。
