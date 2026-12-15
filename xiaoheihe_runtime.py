@@ -88,6 +88,8 @@ class XiaoheiheRuntime:
         self._client: XiaoheiheApiClient | None = None
         self._lock = asyncio.Lock()
         self._qr_lock = asyncio.Lock()
+        # Multiple WebUI tabs/pollers share one upstream QR status request.
+        self._qr_check_task: asyncio.Task[dict[str, Any]] | None = None
 
     async def client(self, *, anonymous: bool = False) -> XiaoheiheApiClient:
         async with self._lock:
@@ -151,14 +153,64 @@ class XiaoheiheRuntime:
                 "remaining_seconds": max(0, int(session.expires_at - time.time())),
             }
 
-    async def check_qr(self) -> dict[str, Any]:
+    async def check_qr(self, *, wait: bool = True) -> dict[str, Any]:
+        """Check QR state without holding a WebUI request open behind polling."""
+
+        if self.session is None:
+            return {"state": LoginState.IDLE.value, "message": "请先生成二维码"}
+        task = self._qr_check_task
+        if task is not None:
+            if not task.done():
+                if not wait:
+                    return self._qr_progress_payload()
+                return await asyncio.shield(task)
+            try:
+                result = task.result()
+            except BaseException:
+                self._qr_check_task = None
+                if not wait:
+                    return self._qr_progress_payload("二维码状态检查失败，请稍后重试")
+                raise
+            self._qr_check_task = None
+            return result
+
+        task = asyncio.create_task(self._check_qr_once(), name="xiaoheihe-qr-check")
+        task.add_done_callback(self._consume_qr_task_exception)
+        self._qr_check_task = task
+        if not wait:
+            return self._qr_progress_payload()
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and self._qr_check_task is task:
+                self._qr_check_task = None
+
+    @staticmethod
+    def _consume_qr_task_exception(task: asyncio.Task[dict[str, Any]]) -> None:
+        try:
+            task.exception()
+        except BaseException:
+            pass
+
+    def _qr_progress_payload(self, message: str = "二维码状态检查进行中，请稍候") -> dict[str, Any]:
+        session = self.session
+        return {
+            "state": session.state.value if session else LoginState.IDLE.value,
+            "message": message,
+            "profile_id": self.profile_id,
+            "nickname": self.credentials.nickname if self.credentials else "",
+        }
+
+    async def _check_qr_once(self) -> dict[str, Any]:
         async with self._qr_lock:
             session = self.session
             if session is None:
                 return {"state": LoginState.IDLE.value, "message": "请先生成二维码"}
             client = await self.client(anonymous=True)
-            state, message, credentials = await client.check_qr(session)
-            await client.close()
+            try:
+                state, message, credentials = await client.check_qr(session)
+            finally:
+                await client.close()
             # A newer request may have replaced this session while the network
             # call was in flight. Never let an old response overwrite it.
             if self.session is not session:

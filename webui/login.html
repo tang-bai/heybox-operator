@@ -56,7 +56,42 @@
     const countdownNode = document.querySelector('#countdown');
     const newQrButton = document.querySelector('#new-qr');
     let refreshTimer = null;
-    let refreshInFlight = false;
+    // Serialize status polling and QR generation from this page. The runtime
+    // also coalesces followers so multiple tabs cannot pile up WebUI requests.
+    let requestInFlight = false;
+    const REQUEST_LOCK_KEY = 'maibot-heybox-login-request';
+    const REQUEST_LOCK_TTL_MS = 10000;
+    const REQUEST_OWNER = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+
+    function readRequestLock() {
+      try { return JSON.parse(localStorage.getItem(REQUEST_LOCK_KEY) || 'null'); } catch (_) { return null; }
+    }
+
+    function writeRequestLock(value) {
+      try { localStorage.setItem(REQUEST_LOCK_KEY, JSON.stringify(value)); return true; } catch (_) { return false; }
+    }
+
+    function removeRequestLock() {
+      try { localStorage.removeItem(REQUEST_LOCK_KEY); } catch (_) {}
+    }
+
+    async function withRequestLock(work) {
+      // navigator.locks is denied in MaiBot's embedded WebUI context. Use
+      // localStorage when available; the runtime still coalesces requests if
+      // storage is unavailable or disabled by the host.
+      const current = readRequestLock();
+      const now = Date.now();
+      if (current && now - Number(current.time || 0) < REQUEST_LOCK_TTL_MS) return false;
+      if (!writeRequestLock({ owner: REQUEST_OWNER, time: now })) return await work();
+      try {
+        const claimed = readRequestLock();
+        if (!claimed || claimed.owner !== REQUEST_OWNER) return false;
+        return await work();
+      } finally {
+        const claimed = readRequestLock();
+        if (claimed && claimed.owner === REQUEST_OWNER) removeRequestLock();
+      }
+    }
 
     function render(data) {
       const state = String(data?.state || 'unknown');
@@ -87,24 +122,31 @@
     }
 
     async function refresh() {
-      if (refreshInFlight) return;
-      refreshInFlight = true;
+      if (requestInFlight) return;
+      requestInFlight = true;
+      newQrButton.disabled = true;
       try {
-        render(await maibot.query('status'));
+        const result = await withRequestLock(() => maibot.query('status'));
+        if (result) render(result);
       } catch (error) {
         statusNode.textContent = error?.message || '登录状态读取失败';
       } finally {
-        refreshInFlight = false;
+        requestInFlight = false;
+        newQrButton.disabled = false;
       }
     }
 
     newQrButton.addEventListener('click', async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
       newQrButton.disabled = true;
       try {
-        render(await maibot.action('request_qr', {}));
+        const result = await withRequestLock(() => maibot.action('request_qr', {}));
+        if (result) render(result);
       } catch (error) {
         statusNode.textContent = error?.message || '二维码生成失败';
       } finally {
+        requestInFlight = false;
         newQrButton.disabled = false;
       }
     });

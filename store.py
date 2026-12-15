@@ -36,6 +36,10 @@ class OperatorStore:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (profile_id, kind)
             );
+            CREATE TABLE IF NOT EXISTS cooldown_activity (
+                kind TEXT PRIMARY KEY,
+                last_at REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS incoming_events (
                 event_key TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -313,6 +317,15 @@ class OperatorStore:
         )
         self._conn.commit()
 
+    def annotate_outgoing(self, action_key: str, error: str) -> None:
+        """Update only the audit label; never touch updated_at (cooldown source)."""
+
+        self._conn.execute(
+            "UPDATE outgoing_actions SET error=? WHERE action_key=?",
+            (str(error)[:500], action_key),
+        )
+        self._conn.commit()
+
     def merge_outgoing_metadata(self, action_key: str, updates: dict[str, Any]) -> None:
         """Merge small audit markers without replacing the original request."""
 
@@ -354,6 +367,7 @@ class OperatorStore:
         self,
         kind: str | None = None,
         *,
+        kinds: tuple[str, ...] = (),
         target_id: str | None = None,
         exclude_action_key: str = "",
         exclude_kinds: tuple[str, ...] = (),
@@ -373,6 +387,9 @@ class OperatorStore:
         if kind:
             clauses.append("kind=?")
             params.append(kind)
+        if kinds:
+            clauses.append(f"kind IN ({', '.join('?' for _ in kinds)})")
+            params.extend(kinds)
         if target_id is not None:
             clauses.append("target_id=?")
             params.append(str(target_id))
@@ -389,6 +406,28 @@ class OperatorStore:
         )
         row = self._conn.execute(query, tuple(params)).fetchone()
         return float(row["updated_at"]) if row else None
+
+    def last_activity_at(self, kind: str) -> float | None:
+        row = self._conn.execute(
+            "SELECT last_at FROM cooldown_activity WHERE kind=?", (kind,)
+        ).fetchone()
+        return float(row["last_at"]) if row else None
+
+    def record_activity_at(self, kind: str, when: float) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO cooldown_activity(kind, last_at) VALUES (?, ?)
+            ON CONFLICT(kind) DO UPDATE SET last_at=MAX(last_at, excluded.last_at)
+            """,
+            (kind, when),
+        )
+        self._conn.commit()
+
+    def last_seen_post_at(self) -> float | None:
+        row = self._conn.execute("SELECT MAX(seen_at) AS latest FROM seen_posts").fetchone()
+        if not row or row["latest"] is None:
+            return None
+        return float(row["latest"])
 
     def record_seen_post(
         self,

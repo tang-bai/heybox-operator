@@ -103,6 +103,7 @@
       planned: '计划中',
       suppressed: '已抑制',
       sending: '发送中',
+      accepted: '已发送',
       verified: '已确认',
       send_unknown: '结果未知',
       failed: '失败',
@@ -151,7 +152,7 @@
     function renderQueue(data) {
       const counters = data.counters || {};
       queueNode.replaceChildren();
-      ['planned', 'suppressed', 'sending', 'verified', 'send_unknown', 'failed', 'dry_run'].forEach(function (key) {
+      ['planned', 'suppressed', 'sending', 'accepted', 'verified', 'send_unknown', 'failed', 'dry_run'].forEach(function (key) {
         const chip = el('span', 'chip', STATUS_LABEL[key] + ' ');
         chip.append(el('b', '', counters[key] || 0));
         queueNode.append(chip);
@@ -201,7 +202,7 @@
         tr.append(el('td', '', item.kind || '-'));
         const statusCell = el('td', 'nowrap');
         const status = String(item.status || '');
-        const cls = status === 'verified' ? 'ok' : (status === 'failed' ? 'bad' : (status === 'send_unknown' ? 'warn' : ''));
+        const cls = status === 'verified' ? 'ok' : (status === 'failed' ? 'bad' : (status === 'send_unknown' || status === 'accepted' ? 'warn' : ''));
         statusCell.append(el('span', cls, STATUS_LABEL[status] || status || '-'));
         tr.append(statusCell);
         const targetText = (item.post_id || item.target || '-') + (item.external_id ? ' → ' + item.external_id : '');

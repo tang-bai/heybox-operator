@@ -6,7 +6,8 @@ import json
 import random
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, ClassVar, Iterable, Literal, get_args
 
@@ -120,6 +121,35 @@ POST_TARGET_OPTIONS = ("",) + COMMUNITY_OPTIONS
 DEFAULT_COMMUNITY_ALLOWLIST = ("PC游戏", "盒友杂谈")
 MAX_ALLOWLIST_ITEMS = 10
 MAX_POST_TARGETS = 2
+
+# 匿名公开读回被验证码拦截后的暂停时长、单轮核验预算与复核时间窗。
+READBACK_BLOCK_SECONDS = 1800
+RECONCILE_READBACK_BUDGET = 5
+RECONCILE_MAX_AGE_SECONDS = 24 * 60 * 60
+
+# 读回失败原因 -> 仪表盘可读文案；发送本身已由接口确认。
+_READBACK_DISPLAY = {
+    "readback_blocked:captcha": "已发送；公开读回被验证码拦截（未确认公开）",
+    "readback_blocked:paused": "已发送；公开读回暂停中（未确认公开）",
+    "readback_not_public": "已发送；公开读回未找到（可能审核中）",
+    "pending_public_readback": "已发送；公开读回待确认",
+}
+
+_ANTIBOT_HINTS = ("show_captcha", "captcha", "安全验证", "人机验证", "verify_code")
+
+
+def _is_antibot_rejection(value: object) -> bool:
+    """Return True when an upstream rejection is an anti-bot challenge."""
+
+    text = str(value or "").casefold()
+    return any(hint in text for hint in _ANTIBOT_HINTS)
+
+
+def _display_error(row: Mapping[str, Any]) -> str:
+    error = str(row.get("error") or "")
+    if str(row.get("status") or "") == OutgoingStatus.ACCEPTED.value and error in _READBACK_DISPLAY:
+        return _READBACK_DISPLAY[error]
+    return error
 
 
 def _hhmm_to_minutes(value: object) -> int | None:
@@ -349,29 +379,36 @@ class XiaoheiheBrowseSection(PluginConfigBase):
     )
     feed_interval_seconds: int = _ui_field(
         label="推荐流浏览间隔（秒）",
-        hint="两次逛推荐流的平均间隔；每次实际间隔在它的 0.5–1.5 倍之间随机，不会整点触发。发布版推荐 600 秒（10 分钟），可按账号活跃度和模型额度自行调整。",
+        hint="两次逛推荐流的期望间隔；每次实际间隔会随机变化，并且不会短于下面的「刷帖场次冷却时间」。",
         order=1,
         default=600,
         step=300,
     )
+    feed_cooldown_seconds: int = _ui_field(
+        label="刷帖场次冷却时间（秒）",
+        hint="两次推荐流浏览场次之间的最短间隔；从上一场浏览结束后计时，用于避免短时间连续刷帖。默认 900 秒（15 分钟）。",
+        order=2,
+        default=900,
+        step=60,
+    )
     feed_active_start_time: str = _ui_field(
         label="AI 浏览开始时间",
         hint="只限制推荐流读取和主动评论的时间窗口，使用服务器本地时间 HH:MM；默认 08:00。与结束时间相同表示全天。",
-        order=2,
+        order=3,
         default="08:00",
         placeholder="例如 08:00",
     )
     feed_active_end_time: str = _ui_field(
         label="AI 浏览结束时间",
         hint="只限制推荐流读取和主动评论的时间窗口，使用服务器本地时间 HH:MM；默认 23:00。支持跨午夜窗口。",
-        order=3,
+        order=4,
         default="23:00",
         placeholder="例如 23:00",
     )
     game_topic_hints: list[str] = _ui_field(
         label="浏览内容关键词（可选）",
         hint="留空则不按关键词过滤，浏览和互动范围完全由下方「社区白名单」决定。填了就只处理命中这些关键词的帖子。",
-        order=4,
+        order=5,
         default_factory=list,
     )
 
@@ -398,7 +435,7 @@ class XiaoheiheAutomationSection(PluginConfigBase):
     likes_per_day: int = _ui_field(
         label="每日点赞数",
         hint="逛推荐流时给命中浏览范围（社区白名单 + 可选关键词）的帖子点赞，每天最多这么多个，同一帖子只赞一次；设为 0 表示不点赞。",
-        order=9,
+        order=11,
         default=3,
         step=1,
     )
@@ -410,30 +447,37 @@ class XiaoheiheAutomationSection(PluginConfigBase):
         step=1,
     )
     send_cooldown_seconds: int = _ui_field(
-        label="发送冷却时间（秒）",
-        hint="两次发送之间的最短间隔，用于降低重复发送和账号风控风险。",
+        label="全局发送冷却时间（秒）",
+        hint="帖子、评论、通知回复等写操作之间的通用最短间隔。评论还会额外遵守下面的「评论冷却时间」。",
         order=3,
         default=120,
+        step=30,
+    )
+    comment_cooldown_seconds: int = _ui_field(
+        label="评论冷却时间（秒）",
+        hint="两次小黑盒评论之间的最短间隔，包含主动评论和通知回复；从上一条评论发送/结果确认后计时。默认 300 秒（5 分钟）。",
+        order=4,
+        default=300,
         step=30,
     )
     post_active_start_time: str = _ui_field(
         label="自动发帖开始时间",
         hint="只限制主动发帖和失败重试的时间窗口，使用服务器本地时间 HH:MM；默认 10:00。与结束时间相同表示全天。",
-        order=4,
+        order=5,
         default="10:00",
         placeholder="例如 10:00",
     )
     post_active_end_time: str = _ui_field(
         label="自动发帖结束时间",
         hint="只限制主动发帖和失败重试的时间窗口，使用服务器本地时间 HH:MM；默认 22:00。支持跨午夜窗口。",
-        order=5,
+        order=6,
         default="22:00",
         placeholder="例如 22:00",
     )
     community_allowlist: list[str] = _ui_field(
         label="社区白名单",
         hint="允许浏览和主动互动的社区；默认包含 PC 游戏、盒友杂谈。最多选择 10 个，留空表示不主动互动。",
-        order=6,
+        order=7,
         default_factory=lambda: list(DEFAULT_COMMUNITY_ALLOWLIST),
         json_schema_extra={
             "items": {"type": "string", "enum": list(COMMUNITY_OPTIONS)},
@@ -443,19 +487,19 @@ class XiaoheiheAutomationSection(PluginConfigBase):
     post_target_primary: CommunityName = _ui_field(
         label="发帖社区",
         hint="选择要发到哪个社区（版块）。留空表示不自动发帖。",
-        order=7,
+        order=8,
         default="",
     )
     post_target_secondary: HashtagName = _ui_field(
         label="发帖话题标签",
         hint="从常用 #话题标签 里选一个（可选）。想要别的标签，用下方「自定义话题标签」自由填写。留空则不挂话题。",
-        order=8,
+        order=9,
         default="",
     )
     custom_hashtags: str = _ui_field(
         label="自定义话题标签",
         hint="自由填写额外的话题标签，多个用逗号或空格分隔（如：数码评测, 装机）。会追加到上面选的话题标签之后。留空则不追加。",
-        order=9,
+        order=10,
         default="",
     )
     post_topic_ids: list[str] = _ui_field(
@@ -683,6 +727,10 @@ class XiaoheiheConfig(PluginConfigBase):
         return self.browse.feed_interval_seconds
 
     @property
+    def feed_cooldown_seconds(self) -> int:
+        return max(0, int(self.browse.feed_cooldown_seconds))
+
+    @property
     def feed_active_start_time(self) -> str:
         return self.browse.feed_active_start_time
 
@@ -709,6 +757,10 @@ class XiaoheiheConfig(PluginConfigBase):
     @property
     def send_cooldown_seconds(self) -> int:
         return self.automation.send_cooldown_seconds
+
+    @property
+    def comment_cooldown_seconds(self) -> int:
+        return max(0, int(self.automation.comment_cooldown_seconds))
 
     @property
     def post_active_start_time(self) -> str:
@@ -896,9 +948,11 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         self._worker: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._next_feed_at = 0.0
+        self._active_cooldown_kinds: set[str] = set()
         self._rng = random.Random()
         self._last_dm_poll_at = 0.0
         self._dm_blocked_until = 0.0
+        self._readback_blocked_until = 0.0
         self._manual_cookie_applied = ""
         self._topic_id_cache: dict[str, str] = {}
 
@@ -1075,7 +1129,7 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
             "小黑盒生成链路：%s",
             "宿主 Replyer（人格/记忆/Hook）" if self.config.use_host_replyer else "插件模型",
         )
-        # 重启后不立刻去逛，过一会儿再打开，避免每次重启都在同一时刻出现一轮动作。
+        # 启动延迟与持久化冷却独立；后者在真正读取推荐流时检查。
         self._next_feed_at = time.time() + self._rng.uniform(120, 900)
         if self._image_gen is not None:
             self.ctx.logger.info("小黑盒生图：使用直连生图 API（model=%s）", self._image_gen.model)
@@ -1274,14 +1328,19 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
             await self._poll_direct_messages(client)
         if self.config.summary_enabled:
             await self._maybe_publish_digest(client)
-        if now >= self._next_feed_at:
-            self._next_feed_at = now + self._next_feed_gap()
-            if post_window_active or browse_window_active:
-                await self._proactive_once(
-                    client,
-                    post_window_active=post_window_active,
-                    browse_window_active=browse_window_active,
-                )
+        if time.time() >= self._next_feed_at:
+            # 后台轮询与手动检查共用一个调度入口，进行中不再启动另一轮。
+            self._next_feed_at = float("inf")
+            try:
+                if post_window_active or browse_window_active:
+                    await self._proactive_once(
+                        client,
+                        post_window_active=post_window_active,
+                        browse_window_active=browse_window_active,
+                    )
+            finally:
+                # 从本轮操作结束后重新计时，避免浏览期间的耗时压缩下一轮间隔。
+                self._next_feed_at = time.time() + self._next_feed_gap()
 
     async def _retry_suppressed_comments(self, client) -> None:
         """Retry comments suppressed by cooldown or by an operator request.
@@ -1967,7 +2026,7 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
     def _cooldown_ready(self, *, exclude_action_key: str = "") -> bool:
         if self._store is None:
             return False
-        # 点赞不占评论和回复的发送冷却。
+        # 点赞不占全局发送冷却。
         previous = self._store.last_outgoing_at(
             exclude_action_key=exclude_action_key,
             exclude_kinds=("post_like",),
@@ -1975,6 +2034,39 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         if previous is None:
             return True
         return time.time() - previous >= max(0, int(self.config.send_cooldown_seconds))
+
+    def _cooldown_key(self, kind: str) -> str:
+        return f"{self.config.profile_id}:{kind}"
+
+    @asynccontextmanager
+    async def _cooldown_slot(
+        self, kind: Literal["feed", "comment"], seconds: int, *, exclude_action_key: str = ""
+    ) -> AsyncIterator[bool]:
+        store = self._store
+        if store is None or kind in self._active_cooldown_kinds:
+            yield False
+            return
+        cooldown_key = self._cooldown_key(kind)
+        previous = store.last_activity_at(cooldown_key)
+        if previous is None and seconds > 0 and kind == "comment":
+            previous = store.last_outgoing_at(
+                kinds=("notification_reply", "proactive_comment"),
+                exclude_action_key=exclude_action_key,
+            )
+        now = time.time()
+        if seconds > 0 and previous is not None and now - previous < seconds:
+            yield False
+            return
+        # 在第一次 await 之前占位。开始与结束都落盘，失败、取消和重启也保留间隔。
+        self._active_cooldown_kinds.add(kind)
+        try:
+            store.record_activity_at(cooldown_key, now)
+            try:
+                yield True
+            finally:
+                store.record_activity_at(cooldown_key, time.time())
+        finally:
+            self._active_cooldown_kinds.discard(kind)
 
     async def _dispatch_comment(self, client, *, action_key: str, route: RoutingTarget, content: str) -> None:
         assert self._store is not None
@@ -1984,6 +2076,16 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         if not self._cooldown_ready(exclude_action_key=action_key):
             self._store.update_outgoing(action_key, OutgoingStatus.SUPPRESSED, error="cooldown")
             return
+        async with self._cooldown_slot(
+            "comment", self.config.comment_cooldown_seconds, exclude_action_key=action_key
+        ) as allowed:
+            if not allowed:
+                self._store.update_outgoing(action_key, OutgoingStatus.SUPPRESSED, error="cooldown")
+                return
+            await self._send_comment(client, action_key=action_key, route=route, content=content)
+
+    async def _send_comment(self, client, *, action_key: str, route: RoutingTarget, content: str) -> None:
+        assert self._store is not None
         # Persist the send boundary before touching the external API. If the
         # process dies after this point, reconciliation may read back the
         # thread, but it must never blindly issue the same write again.
@@ -2005,7 +2107,7 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                     parent_comment_id=str(result.external_comment_id),
                     notification_id=str(getattr(route, "notification_id", "")),
                 )
-            verified = await self._verify_comment(
+            verified, readback_reason = await self._verify_comment_detailed(
                 client,
                 verify_route,
                 content,
@@ -2017,8 +2119,16 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                 action_key,
                 status,
                 external_id=result.external_comment_id,
-                error="" if verified else "pending_public_readback",
+                error="" if verified else (readback_reason or "pending_public_readback"),
             )
+            if not verified:
+                # 发送接口已确认成功；这里只说明公开读回没有确认，不等于发送失败。
+                self.ctx.logger.info(
+                    "小黑盒评论已发送，公开读回未确认：action=%s reason=%s comment_id=%s",
+                    action_key[:40],
+                    readback_reason or "pending_public_readback",
+                    str(result.external_comment_id)[:40],
+                )
         except Exception as exc:  # noqa: BLE001
             category = str(getattr(exc, "category", ""))
             status = OutgoingStatus.FAILED if category in {
@@ -2045,6 +2155,19 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                 detail_keys,
             )
 
+    def _note_readback_blocked(self, detail: str) -> None:
+        """Pause anonymous public readback after an anti-bot rejection."""
+
+        now = time.time()
+        was_blocked = now < self._readback_blocked_until
+        self._readback_blocked_until = now + READBACK_BLOCK_SECONDS
+        if not was_blocked:
+            self.ctx.logger.warning(
+                "小黑盒公开读回被验证码拦截，%s 秒内暂停公开核验：%s",
+                READBACK_BLOCK_SECONDS,
+                str(detail)[:120],
+            )
+
     async def _verify_comment(
         self,
         client,
@@ -2054,9 +2177,31 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         external_comment_id: str = "",
         public_only: bool = False,
     ) -> bool:
+        verified, _reason = await self._verify_comment_detailed(
+            client,
+            route,
+            content,
+            external_comment_id=external_comment_id,
+            public_only=public_only,
+        )
+        return verified
+
+    async def _verify_comment_detailed(
+        self,
+        client,
+        route: RoutingTarget,
+        content: str,
+        *,
+        external_comment_id: str = "",
+        public_only: bool = False,
+    ) -> tuple[bool, str]:
+        """Return (verified, reason). reason is empty only when verified."""
+
         expected = _squash_text(content)
         if not expected:
-            return False
+            return False, "readback_not_public"
+        if public_only and time.time() < self._readback_blocked_until:
+            return False, "readback_blocked:paused"
         candidates: list[dict[str, object]] = []
         read_client = client
         anonymous_client = None
@@ -2076,6 +2221,7 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                     read_client = anonymous_client
             except Exception as exc:  # noqa: BLE001
                 self._log_debug("匿名公开评论客户端创建失败：%s", _error_label(exc))
+        read_error = ""
         try:
             try:
                 context = await read_client.fetch_thread_context(
@@ -2090,7 +2236,10 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                 )
             candidates.extend(_iter_comment_nodes(getattr(context, "comments", []) or []))
         except Exception as exc:  # noqa: BLE001
-            self._log_debug("小黑盒评论读回核验失败：%s", _error_label(exc))
+            read_error = _error_label(exc)
+            self._log_debug("小黑盒评论读回核验失败：%s", read_error)
+            if public_only and _is_antibot_rejection(read_error):
+                self._note_readback_blocked(read_error)
         finally:
             if anonymous_client is not None:
                 try:
@@ -2099,13 +2248,20 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                     pass
                 anonymous_client = None
         if _comment_matches(candidates, expected, external_comment_id):
-            return True
+            return True, ""
         if public_only:
-            return False
+            if read_error:
+                reason = (
+                    "readback_blocked:captcha"
+                    if _is_antibot_rejection(read_error)
+                    else "pending_public_readback"
+                )
+                return False, reason
+            return False, "readback_not_public"
         # 账号侧近期评论列表只能证明“本人可见”，不能证明公开可见。
         recent = getattr(client, "recent_comments", None)
         if not callable(recent):
-            return False
+            return False, "pending_public_readback"
         try:
             items = await recent(route, limit=30)
             private_candidates = _iter_comment_nodes(items if isinstance(items, list) else [])
@@ -2116,11 +2272,12 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                     route.post_id,
                     external_comment_id,
                 )
-            return private_match and not public_only
+            matched = bool(private_match and not public_only)
+            return matched, ("" if matched else "readback_not_public")
         except Exception as exc:  # noqa: BLE001
             self._log_debug("小黑盒近期评论核验失败：%s", _error_label(exc))
-            return False
-        return False
+            return False, "pending_public_readback"
+        return False, "pending_public_readback"
 
     async def _reconcile_unknowns(self, client) -> None:
         if self._store is None:
@@ -2128,6 +2285,10 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         rows: list[dict[str, object]] = []
         for status in (OutgoingStatus.SENDING, OutgoingStatus.SEND_UNKNOWN, OutgoingStatus.ACCEPTED):
             rows.extend(self._store.list_outgoing(status=status, limit=30))
+        # 公开读回是匿名请求，容易触发风控：限制单轮次数并在被拦截后整体暂停。
+        readback_budget = RECONCILE_READBACK_BUDGET
+        readback_paused = time.time() < self._readback_blocked_until
+        now = time.time()
         for row in rows:
             metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
             try:
@@ -2138,14 +2299,25 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                         root_comment_id=str(metadata.get("root_comment_id") or ""),
                         parent_comment_id=str(metadata.get("parent_comment_id") or ""),
                     )
-                    if route.post_id and await self._verify_comment(
+                    if not route.post_id:
+                        continue
+                    if readback_paused or readback_budget <= 0:
+                        continue
+                    if now - float(row.get("updated_at") or 0) > RECONCILE_MAX_AGE_SECONDS:
+                        continue
+                    readback_budget -= 1
+                    verified, reason = await self._verify_comment_detailed(
                         client,
                         route,
                         str(row.get("content") or ""),
                         external_comment_id=str(row.get("external_id") or ""),
                         public_only=True,
-                    ):
+                    )
+                    if verified:
                         self._store.update_outgoing(row["action_key"], OutgoingStatus.VERIFIED)
+                    elif reason and reason != str(row.get("error") or ""):
+                        # 只改审计标签，不动 updated_at，避免影响发送冷却。
+                        self._store.annotate_outgoing(row["action_key"], reason)
                 elif row.get("kind") == "post_like":
                     # 点赞中途重启：点赞可安全重做，记 failed 让以后的浏览重新判断。
                     self._store.update_outgoing(row["action_key"], OutgoingStatus.FAILED, error="interrupted")
@@ -2192,20 +2364,22 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         if await self._persona_asleep():
             self.ctx.logger.info("小黑盒本次不逛：生活状态显示她在睡觉或小睡")
             return
+        # 优先让正常浏览使用推荐流，发帖补素材不会抢占本轮浏览。
+        if browse_window_active:
+            await self._browse_session(client)
         if (
             post_window_active
             and not self.config.summary_enabled
             and self._within_quota("proactive_post", int(self.config.posts_per_day))
         ):
             await self._create_proactive_post(client)
-        if browse_window_active:
-            await self._browse_session(client)
 
     def _next_feed_gap(self) -> float:
-        """下次逛推荐流的间隔：配置值的 0.5–1.5 倍，避免每天同一时刻出现。"""
+        """保留原有调度间隔，但不早于配置的刷帖冷却。"""
 
         base = max(300, int(self.config.feed_interval_seconds))
-        return base * self._rng.uniform(0.5, 1.5)
+        minimum = max(0, int(self.config.feed_cooldown_seconds))
+        return max(float(minimum), base * self._rng.uniform(0.5, 1.5))
 
     async def _persona_asleep(self) -> bool:
         """生活频率显示她在睡觉或小睡时不刷小黑盒；读不到生活状态时按醒着处理。"""
@@ -2384,11 +2558,14 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         fetch_feed = getattr(client, "fetch_feed", None)
         if fetch_feed is None:
             return seen
-        try:
-            page = await fetch_feed(offset=0)
-        except Exception as exc:  # noqa: BLE001
-            self._log_debug("发帖前补拉推荐流失败：%s", type(exc).__name__)
-            return seen
+        async with self._cooldown_slot("feed", self.config.feed_cooldown_seconds) as allowed:
+            if not allowed:
+                return seen
+            try:
+                page = await fetch_feed(offset=0)
+            except Exception as exc:  # noqa: BLE001
+                self._log_debug("发帖前补拉推荐流失败：%s", type(exc).__name__)
+                return seen
         merged = list(seen)
         known = {str(item.get("post_id") or "") for item in seen}
         for item in page.items:
@@ -2415,7 +2592,12 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         return merged
 
     async def _browse_session(self, client) -> None:
-        """像人一样逛一次推荐流：点开几篇看，大多只看不评，偶尔点赞，最多评论一条。"""
+        async with self._cooldown_slot("feed", self.config.feed_cooldown_seconds) as allowed:
+            if allowed:
+                await self._run_browse_session(client)
+
+    async def _run_browse_session(self, client) -> None:
+        """读取一轮推荐流，最多主动评论一次。"""
 
         try:
             page = await client.fetch_feed(offset=0)
@@ -2926,7 +3108,9 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
             },
             "settings_help": {
                 "mode": "dry_run 只记录计划；auto 才会真实发送",
-                "feed_interval_seconds": "两次逛推荐流的平均间隔，实际在 0.5–1.5 倍之间随机；推荐 600 秒。每次点开 2–4 篇，多数只看不评",
+                "feed_interval_seconds": "两次逛推荐流的期望间隔，实际会随机变化；推荐 600 秒。",
+                "feed_cooldown_seconds": f"两次刷帖场次至少间隔 {int(self.config.feed_cooldown_seconds)} 秒，从上一场结束后计时",
+                "comment_cooldown_seconds": f"主动评论和通知回复至少间隔 {int(self.config.comment_cooldown_seconds)} 秒",
                 "likes_per_day": "每天最多点赞数；只赞命中浏览范围的帖子，同一帖子只赞一次",
                 "feed_active_window": f"AI 浏览和主动评论只在服务器本地时间 {self.config.feed_active_start_time}-{self.config.feed_active_end_time} 运行；与发帖时间窗口独立",
                 "post_active_window": f"主动发帖和发送前失败重试只在服务器本地时间 {self.config.post_active_start_time}-{self.config.post_active_end_time} 运行",
@@ -2958,8 +3142,9 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
     async def handle_check_login(self, **kwargs):
         if self._runtime is None:
             return {"success": False, "message": "插件尚未加载"}
+        wait = bool(kwargs.get("wait", True))
         try:
-            result = await self._runtime.check_qr()
+            result = await self._runtime.check_qr(wait=wait)
             safe_result = {
                 key: result.get(key)
                 for key in ("state", "message", "nickname")
@@ -3029,7 +3214,9 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
         if self._runtime is None:
             return self._webui_login_payload({"state": "failed", "message": "插件尚未加载"})
         if self._runtime.session is not None:
-            result = await self.handle_check_login()
+            # The host limits concurrent WebUI requests. Start/continue the
+            # upstream QR check without keeping this API request open.
+            result = await self.handle_check_login(wait=False)
         else:
             credentials = self._runtime.credentials
             result = {
@@ -3150,6 +3337,7 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
             "planned": 0,
             "suppressed": 0,
             "sending": 0,
+            "accepted": 0,
             "failed": 0,
             "send_unknown": 0,
             "verified": 0,
@@ -3172,7 +3360,7 @@ class XiaoheiheOperatorPlugin(MaiBotPlugin):
                         "target": str(row.get("target_id") or "")[:40],
                         "post_id": str(metadata.get("post_id") or "")[:40],
                         "external_id": str(row.get("external_id") or "")[:40],
-                        "error": str(row.get("error") or "")[:120],
+                        "error": _display_error(row)[:120],
                         "preview": normalize_text(str(row.get("content") or ""), 60),
                         "updated_at": int(float(row.get("updated_at") or 0)),
                     }
